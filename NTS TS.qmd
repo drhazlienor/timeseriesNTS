@@ -1,0 +1,2119 @@
+---
+title: "Time-series Analysis of Laboratory-confirmed NTS in Malaysia, 2018-2024"
+subtitle: "[Source Code](https://github.com/drhazlienor/timeseriesNTS.git)"
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-depth: 6
+    number-sections: true
+    theme: cosmo
+editor: visual
+---
+
+**Principal Investigator:** Dr Hazlienor Mohd Hatta (drhazlienor\@hotmail.com, 013-2482836)
+
+**Main supervisor:** Prof. Dr. Kamarul Imran Musa
+
+**Co-supervisor:** Dr Suhaily Mohd Hairon
+
+## Background
+
+### Introduction
+
+Non-typhoidal *Salmonella* (NTS) is a major cause of foodborne illness in Malaysia. Effective surveillance requires distinguishing expected seasonal variation from abnormal increases that may indicate outbreaks. Time series modelling offers a systematic approach to quantify trend and seasonality, generate short-term forecasts, and establish statistical thresholds for early warning. However, regional variability and potential non-linear dynamics may influence model performance and operational applicability.
+
+This study applies a structured time series framework to monthly laboratory-confirmed NTS cases (2018–2024) to develop and evaluate a forecasting-based surveillance approach and assess regional heterogeneity in disease dynamics.
+
+### Objectives
+
+**General Objective**\
+To develop and evaluate a forecasting framework for early detection of excess laboratory-confirmed NTS cases in Malaysia.
+
+**Specific Objectives**
+
+1.  To characterize temporal trends and seasonal patterns of lab-confirmed NTS cases.
+
+2.  To develop and compare ARIMA-based models with benchmark and ETS models.
+
+3.  To evaluate hybrid ARIMA–LSTM refinement for improved predictive performance.
+
+4.  To establish forecast-based thresholds for excess case detection.
+
+5.  To assess regional heterogeneity and its implications for national versus regional surveillance strategies.
+
+### Method
+
+![](images/method%20flow%20chart.png){fig-align="center"}
+
+## Prepare environment
+
+```{r}
+library(tidyverse)
+library(fpp3)
+library(readr)
+library(feasts)
+library(fable)
+library(fabletools)
+library(ggtime)
+library(ISOweek)
+library(tseries)
+library(tsibble)
+library(scales)
+```
+
+## Load data
+
+```{r}
+library(readxl)
+lab_raw <- read_excel("NTS TS.xlsx")
+```
+
+```{r}
+lab_raw <- lab_raw %>%
+  mutate(across(where(is.character), as.factor))
+```
+
+```{r}
+summary(lab_raw)
+```
+
+```{r}
+lab_raw <- lab_raw %>% select(-id)
+```
+
+## Data wrangling
+
+convert date
+
+```{r}
+lab <- lab_raw %>%
+mutate(date = ymd(date))
+```
+
+```{r}
+lab <- lab %>%
+  mutate(week = yearweek(date))
+```
+
+```{r}
+lab <- lab %>%
+  mutate(month = yearmonth(date))
+```
+
+```{r}
+lab <- lab %>%
+  mutate(year = year(date))
+```
+
+convert to tsibble
+
+```{r}
+lab_month <- lab %>%
+  count(month, name = "cases")
+```
+
+```{r}
+lab_month <- lab_month %>%
+      as_tsibble(
+      index = month
+)
+```
+
+## Data analysis
+
+Box-Jenkins methodology
+
+1.  Identify stationarity
+
+2.  Difference if needed
+
+3.  Inspect ACF/PACF
+
+4.  Estimate ARIMA
+
+5.  Diagnose residuals
+
+### Overall
+
+#### Monthly trend
+
+```{r}
+lab_month %>%
+  autoplot(cases) +
+  scale_x_yearmonth(breaks = "1 year") +
+  labs(
+    y = "NTS cases",
+    title = "Monthly trend of NTS cases"
+  )
+```
+
+Clear upward shift after 2022, Recurrent within-year fluctuations - likely seasonality, dip around early 2020 (pandemic effect?), Increasing variability in later years
+
+#### Seasonal plot
+
+```{r}
+lab_month %>%
+gg_season(cases, period = 'year') +
+labs(x = "Month", y = "NTS cases",
+title = "Seasonal plot of NTS cases")
+```
+
+```{r}
+lab_month %>%
+gg_subseries(cases) +
+labs(y = "NTS cases",
+title = "Subseries plot: NTS cases 2018-2024")
+```
+
+#### Decomposition
+
+```{r}
+fit_stl <- lab_month %>%
+  model(
+    STL(cases ~ trend(window = 13) + season(window = "periodic"))
+  )
+
+components_stl <- components(fit_stl)
+
+autoplot(components_stl)
+
+```
+
+-   cases: Clear fluctuations across months, dip around 2020–2021, strong rise starting 2022, higher peaks in 2023–2024
+
+-   trend: Gradual increase from 2018-2019, decline during 2020–2021 (pandemic period), strong upward acceleration from 2022-mid 2024, slight drop at end 2024 --\> non stationary long-term trend
+
+-   seasonal_year: consistent repeating pattern --\> annual seasonality ; additive structure –\> classical decomposition
+
+-   remainder: Random scatter around zero, some larger spikes in 2023–2024, no clear repeating pattern --\> acceptable
+
+**White noise check**
+
+Ljung–Box test: H0 The series is white noise (no autocorrelation up to the tested lag)
+
+```{r}
+lab_month %>%
+  features(cases, ljung_box, lag = 36)
+```
+
+p value \<0.001 : reject the null hypothesis. Ljung–Box tests conducted up to 36 monthly lags indicated that the series was not consistent with white noise (p \< 0.001), confirming the presence of temporal structure and justifying further time-series analysis
+
+**remove seasonality STL decomposition**
+
+```{r}
+lab_month %>%
+  model(STL(cases ~ season(window = "periodic"))) %>%
+  components() %>%
+  as_tsibble(index = month) %>%
+  features(remainder, ljung_box, lag = 36)
+
+```
+
+After removing trend and seasonality, there is no remaining autocorrelation (p value \>0.05) -\> temporal dependence disappears after decomposition
+
+#### Stationary test
+
+-   Augmented Dickey–Fuller (ADF) - **H₀**: series has a unit root (non-stationary), p \< 0.05 → stationary
+
+-   KPSS - **H₀**: series is stationary, p \< 0.05 → non-stationary
+
+```{r}
+library(tseries)
+
+# ADF test
+adf.test(lab_month$cases)
+
+# KPSS test
+kpss.test(lab_month$cases)
+
+```
+
+Unit root
+
+```{r}
+unitroot_ndiffs(lab_month$cases)
+```
+
+d=1
+
+```{r}
+unitroot_nsdiffs(lab_month$cases, m = 12)
+
+```
+
+D=0
+
+Trend non-stationarity, but stable seasonality
+
+#### Differencing
+
+Apply regular differencing (d = 1, D = 0) and re-test
+
+```{r}
+# Apply regular differencing only 
+cases_diff1 <- diff(lab_month$cases, differences = 1)
+
+# Remove NA values created by differencing
+cases_diff1 <- na.omit(cases_diff1)
+
+# Augmented Dickey-Fuller Test
+adf.test(cases_diff1)
+
+# KPSS Test
+kpss.test(cases_diff1)
+
+
+```
+
+A stochastic trend (needs differencing), a deterministic seasonal pattern (stable across years - no need seasonal differencing)
+
+#### Lag plot
+
+```{r name-of-chunk91, fig.width=10, fig.height=6}
+lab_month %>%
+  gg_lag(cases, lags = 1:12, geom = "point") +
+  theme(
+    axis.text.x = element_text(size = 10, angle = 90, hjust = 1)
+  )
+```
+
+strong positive association at short lags (1–3 months), indicating short-term temporal dependence, rapid decay of dependence lag 4-8, lag 9-12 diffuse scatter.
+
+The seasonal pattern exists, but it is deterministic, not stochastic. possibly no meaningful year-to-year auto regressive component
+
+**short, medium and seasonal lag plot**
+
+```{r}
+lab_month %>%
+  gg_lag(cases, lags = c(1, 2, 3, 4, 5, 6, 12, 24, 36), geom = "point")
+```
+
+-   Strong positive relationship was observed at lags 1–3 months
+
+-   The strength of association decreased rapidly at higher lags
+
+-   At lag 12, 24, and 36 months, no clear linear year-to-year relationship was observed
+
+-   Seasonal clustering by month was visible, indicating deterministic seasonality.
+
+    --\> short-term dependence without meaningful seasonal autoregressive persistence.
+
+#### ACF/PACF
+
+on original data
+
+```{r}
+lab_month %>% features(cases, feat_acf)
+```
+
+```{r}
+lab_month %>%
+ACF(cases, lag_max = 36) %>%
+autoplot()
+```
+
+```{r}
+lab_month %>%
+PACF(cases, lag_max = 36) %>%
+autoplot()
+```
+
+**on differenced data**
+
+```{r}
+lab_month %>%
+  mutate(diff1 = difference(cases, 1)) %>%
+  gg_tsdisplay(diff1,
+               plot_type = "partial",
+               lag_max = 36)
+```
+
+ACF: Strong negative spike at lag 1, no slow decay
+
+PACF: Significant negative spike at lag 1, then gradual damping
+
+no repeating spike pattern at multiples of 12
+
+p=0, q=1
+
+suggested model: ARIMA(0,1,1)
+
+### ARIMA
+
+##### model building
+
+### Stochastic ARIMA
+
+ARIMA auto
+
+```{r}
+ARIMA_auto <- lab_month %>%
+  model(auto = ARIMA(cases))
+
+report(ARIMA_auto)
+```
+
+compare model
+
++--------------------------------+--------------------------+-----------------------------------------------------+--------------------------------------------------------------------+
+| Model                          | Structure                | Explanation                                         | Rationale                                                          |
++================================+==========================+=====================================================+====================================================================+
+| 1.  ARIMA(0,1,1)               | MA(1) after differencing | ACF showed significant lag-1 spike with rapid decay | Short-term shock dependence common in infectious disease reporting |
++--------------------------------+--------------------------+-----------------------------------------------------+--------------------------------------------------------------------+
+| 2.  ARIMA(1,1,0)               | AR(1) alternative        | PACF showed lag-1 significance                      | Persistence from previous month’s cases                            |
++--------------------------------+--------------------------+-----------------------------------------------------+--------------------------------------------------------------------+
+| 3.  ARIMA(1,1,1)               | Mixed ARMA               | Both ACF and PACF active at lag 1                   | Allows combined persistence + shock effects                        |
++--------------------------------+--------------------------+-----------------------------------------------------+--------------------------------------------------------------------+
+| 4.  SARIMA(0,1,1)(1,0,0)\[12\] | Seasonal AR(1)           | Monthly data; test lag-12 persistence               | Year-to-year seasonal carryover                                    |
++--------------------------------+--------------------------+-----------------------------------------------------+--------------------------------------------------------------------+
+| 5.  SARIMA(0,1,1)(0,0,1)\[12\] | Seasonal MA(1)           | Test seasonal shock effect                          | Annual environmental or climate shock                              |
++--------------------------------+--------------------------+-----------------------------------------------------+--------------------------------------------------------------------+
+
+##### split data
+
+```{r}
+train <- lab_month %>%
+  filter_index("2018 Jan" ~ "2023 Dec")
+
+test <- lab_month %>%
+  filter_index("2024 Jan" ~ "2024 Dec")
+```
+
+##### fit model
+
+```{r}
+models <- train %>%
+  model(
+    M1_ARIMA011 = ARIMA(cases ~ pdq(0,1,1)),
+    M2_ARIMA110 = ARIMA(cases ~ pdq(1,1,0)),
+    M3_ARIMA111 = ARIMA(cases ~ pdq(1,1,1)),
+    M4_SARIMA011_100 = ARIMA(cases ~ pdq(0,1,1) + PDQ(1,0,0)),
+    M5_SARIMA011_001 = ARIMA(cases ~ pdq(0,1,1) + PDQ(0,0,1))
+  )
+
+```
+
+##### compare model
+
+```{r}
+glance(models) %>%
+  arrange(AICc)
+```
+
+##### residuals diagnostic
+
+Model 1
+
+```{r}
+models %>%
+  select(M1_ARIMA011) %>%
+  gg_tsresiduals()
+
+models %>%
+  select(M1_ARIMA011) %>%
+  augment() %>%
+  features(.innov, ljung_box, lag = 36)
+
+```
+
+Model 2
+
+```{r}
+models %>%
+  select(M2_ARIMA110) %>%
+  gg_tsresiduals()
+
+models %>%
+  select(M2_ARIMA110) %>%
+  augment() %>%
+  features(.innov, ljung_box, lag = 36)
+```
+
+Model 3
+
+```{r}
+models %>%
+  select(M3_ARIMA111) %>%
+  gg_tsresiduals()
+
+models %>%
+  select(M3_ARIMA111) %>%
+  augment() %>%
+  features(.innov, ljung_box, lag = 36)
+```
+
+Model 4
+
+```{r}
+models %>%
+  select(M4_SARIMA011_100) %>%
+  gg_tsresiduals()
+
+models %>%
+  select(M4_SARIMA011_100) %>%
+  augment() %>%
+  features(.innov, ljung_box, lag = 36)
+```
+
+model 5
+
+```{r}
+models %>%
+  select(M5_SARIMA011_001) %>%
+  gg_tsresiduals()
+
+models %>%
+  select(M5_SARIMA011_001) %>%
+  augment() %>%
+  features(.innov, ljung_box, lag = 36)
+```
+
+All models:
+
+-   Residuals fluctuate randomly around zero, no visible trend, no seasonal pattern, no clustering pattern. remaining errors -\> white noiseLjung-Box test: H₀: Residuals are independently distributed (no autocorrelation)
+
+-   p \>0.05, we fail to reject H₀ -\> white noise residuals.
+
+-   lowest AICc –\> **model 1 ARIMA(0,0,1)**
+
+##### forecast accuracy
+
+```{r}
+fc_arima <- models %>% forecast(new_data = test)
+accuracy(fc_arima, test)
+```
+
+model with best forecasting accuracy –\> **model 4 SARIMA(0,1,1)(1,0,0)\[12\]**
+
+##### best ARIMA model
+
+model 4 or model 1?
+
+points for model 4
+
+-   Lowest RMSE and MAE in the 2024 test set, Although the improvement over ARIMA(0,1,1) was modest, it was consistent across error metrics. In surveillance forecasting, even small reductions in prediction error are valuable. For forecasting applications, predictive performance is prioritised over marginal AICc differences.
+
+-   The seasonal AR(1) captures year-to-year seasonal carryover, which ARIMA(0,1,1) cannot model explicitly. Even though seasonal autocorrelation was subtle in ACF plots, forecast performance suggests its presence.
+
+-   Foodborne salmonellosis is influenced by recurring climatic conditions (temperature, humidity), seasonal food handling and consumption behaviours, agricultural production cycles, Holiday-related food practices. A seasonal AR(1) structure reflects recurring environmental and behavioural risk patterns across years.
+
+-   Parsimony maintained. Only one seasonal parameter was added. The model remains low-order and interpretable. No unnecessary seasonal differencing was introduced. This avoids overfitting while allowing seasonal dependence.
+
+```{r}
+tidy(models) %>%
+  filter(.model == "M4_SARIMA011_100")
+```
+
+Model 1
+
+points for model 1
+
+-   RMSE improvement ≈ 0.21 (less than 0.5%), MAE difference minimal, improvement likely not practically meaningful.
+
+-   test coefficient: Seasonal AR(1) estimate = 0.039, p-value = 0.79, Effect size very close to zero-\> no meaningful seasonal persistence after differencing.
+
+-   ARIMA(0,1,1) lower parameter (most parsimonious), no unnecessary seasonal term, simpler structure reduces overfitting risk, achieved the lowest AICc,
+
+**best ARIMA model –\> MODEL 1 ARIMA(0,11)**
+
+### Deterministic ARIMA
+
+based on seasonal plot, our data shows:
+
+-   A recurring within-year pattern
+
+-   One dominant annual peak
+
+-   Similar seasonal shape across years
+
+-   Different amplitude but similar timing
+
+    --\> stable seasonality but different in magnitude
+
+based on ACF and ARIMA
+
+-   ACF at lag 12 was weak indicates weak stochastic seasonal dependence, but does not imply absence of deterministic seasonality
+
+based on epidemiology
+
+-   NTS influenced by external factors (festive season, holidays, food handling) that vary gradually across the year, Follow annual climate patterns
+
+-   Produce dominant seasonal risk period
+
+Seasonality is:
+
+✔ Present visually\
+✔ Stable in timing\
+✔ Smooth\
+✔ Externally driven\
+✖ Not strongly autocorrelation-driven
+
+--\> **suggest deterministic seasonality**
+
+##### Seasonal dummies
+
+```{r}
+model_sdummy <- train %>%
+  model(
+    ARIMA_sdummy = ARIMA(cases ~ pdq(0,1,1) + PDQ(0,0,0) + factor(month))
+  )
+glance(model_sdummy)
+```
+
+`factor(month)` + differencing causes collinearity / rank issues. So we **discard the dummy model**.
+
+##### Fourier ARIMA
+
+**fitting model on train data**
+
+```{r}
+ARIMA_011<- train %>%
+  model(ARIMA(cases ~ pdq(0,1,1)))
+
+model_fourier_k1 <- train %>%
+  model(ARIMA(cases ~ pdq(0,1,1) + PDQ(0,0,0) + fourier(K = 1)))
+
+model_fourier_k2 <- train %>%
+  model(ARIMA(cases ~ pdq(0,1,1) + PDQ(0,0,0) + fourier(K = 2)))
+
+model_fourier_k3 <- train %>%
+  model(ARIMA(cases ~ pdq(0,1,1) + PDQ(0,0,0) + fourier(K = 3)))
+
+fit_ARIMA_011 <- glance(ARIMA_011)
+fit_k1 <- glance(model_fourier_k1)
+fit_k2 <- glance(model_fourier_k2)
+fit_k3 <- glance(model_fourier_k3)
+
+fit_all <- bind_rows(
+  fit_ARIMA_011,
+  fit_k1,
+  fit_k2,
+  fit_k3
+)
+
+fit_all
+
+
+```
+
+**forecast on test data**
+
+```{r}
+
+fc_A001 <- ARIMA_011 %>% forecast(h = 12)
+fc_k1 <- model_fourier_k1 %>% forecast(h = 12)
+fc_k2 <- model_fourier_k2 %>% forecast(h = 12)
+fc_k3 <- model_fourier_k3 %>% forecast(h = 12)
+
+acc_A001 <- accuracy(fc_A001, test)
+acc_k1 <- accuracy(fc_k1, test)
+acc_k2 <- accuracy(fc_k2, test)
+acc_k3 <- accuracy(fc_k3, test)
+
+acc_all_fourier <- bind_rows(
+  acc_A001,
+  acc_k1,
+  acc_k2,
+  acc_k3
+)
+acc_all_fourier 
+
+```
+
+Plot K1 model
+
+```{r}
+fc_k1_plot <- fc_k1 %>%
+  hilo(level = 95) %>%
+  unpack_hilo(`95%`)
+
+obs_2024 <- lab_month %>%
+  filter(year(month) == 2024)
+
+fc_2024 <- fc_k1_plot %>%
+  filter(year(month) == 2024)
+
+ggplot() +
+
+  # 95% Prediction Interval
+  geom_ribbon(
+    data = fc_2024,
+    aes(x = month,
+        ymin = `95%_lower`,
+        ymax = `95%_upper`,
+        fill = "95% Prediction Interval"),
+    alpha = 0.15
+  ) +
+
+  # Expected (Forecast)
+  geom_line(
+    data = fc_2024,
+    aes(x = month,
+        y = .mean,
+        colour = "Expected"),
+    linewidth = 1.2
+  ) +
+
+  # Observed
+  geom_line(
+    data = obs_2024,
+    aes(x = month,
+        y = cases,
+        colour = "Observed"),
+    linewidth = 1.2
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "Observed" = "black",
+      "Expected" = "#1F78B4"
+    )
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "95% Prediction Interval" = "#1F78B4"
+    )
+  ) +
+
+  labs(
+    title = "Observed vs Expected Monthly NTS Cases, 2024",
+    subtitle = "ARIMA(0,1,1) with Fourier(K = 1)",
+    x = NULL,
+    y = "Number of Cases"
+  ) +
+
+  scale_x_yearmonth(
+  date_breaks = "2 months",
+  date_labels = "%b %Y"
+) +
+  
+  theme_classic(base_size = 13) +
+
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    legend.box = "horizontal",
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(size = 11)
+  )
+
+```
+
+### Final ARIMA model
+
+Final ARIMA model includes:
+
+-   First-order differencing (d = 1)
+
+-   One MA term (q = 1)
+
+-   One annual Fourier harmonic (K = 1)
+
+-   Period = 12 months
+
+So the model has: **Trend + Seasonal component + MA(1) error**
+
+The final ARIMA model can be written as $(1 - B)Y_t = \beta_1 \cos\left(\frac{2\pi t}{12}\right) + \beta_2 \sin\left(\frac{2\pi t}{12}\right) + (1 - \theta B)\varepsilon_t$
+
+### Comparison with Baseline/benchmark Time-series models
+
++---------------+-----------------------------------+----------------------------------+
+| Model         | Assume                            | Applied Epid                     |
++===============+===================================+==================================+
+| NAIVE         | Next month = last month           | No trend, no seasonality         |
++---------------+-----------------------------------+----------------------------------+
+| SNAIVE        | This month = same month last year | Pure deterministic seasonality   |
++---------------+-----------------------------------+----------------------------------+
+| Drift         | Random walk with linear trend     | Persistent upward/downward trend |
++---------------+-----------------------------------+----------------------------------+
+| Mean          | Constant average level            | No dynamics                      |
++---------------+-----------------------------------+----------------------------------+
+
+##### Basic models
+
+```{r}
+nts_bfit <- train%>%
+  model(
+    Seasonal_naive = SNAIVE(cases),
+    Naive          = NAIVE(cases),
+    Drift          = RW(cases ~ drift()),
+    Mean           = MEAN(cases)
+  )
+```
+
+###### **seasonal naive model**
+
+```{r}
+augment(nts_bfit) %>%
+  filter(.model == "Seasonal_naive") %>%
+  ggplot(aes(x = month)) +
+  geom_line(aes(y = cases, colour = "Data")) +
+  geom_line(aes(y = .fitted, colour = "Fitted")) +
+  labs(
+    x = "Year",
+    y = "NTS Cases",
+    colour = "",
+    title = "Observed vs Fitted Values (Seasonal Naïve Model)"
+  )
+```
+
+```{r}
+nts_bfit %>%
+  select(Seasonal_naive) %>%
+  gg_tsresiduals()
+```
+
+###### **naive model**
+
+```{r}
+augment(nts_bfit) %>%
+  filter(.model == "Naive") %>%
+  ggplot(aes(x = month)) +
+  geom_line(aes(y = cases, colour = "Data")) +
+  geom_line(aes(y = .fitted, colour = "Fitted")) +
+  labs(
+    x = "Year",
+    y = "NTS cases",
+    colour = "",
+    title = "Observed vs Fitted Values (Naïve Model)"
+  )
+```
+
+```{r}
+nts_bfit %>%
+  select(Naive) %>%
+  gg_tsresiduals()
+```
+
+###### **drift model**
+
+```{r}
+augment(nts_bfit) %>%
+  filter(.model == "Mean") %>%
+  ggplot(aes(x = month)) +
+  geom_line(aes(y = cases, colour = "Data")) +
+  geom_line(aes(y = .fitted, colour = "Fitted")) +
+  labs(
+    x = "Year",
+    y = "NTS cases",
+    colour = "",
+    title = "Observed vs Fitted Values (Drift Model)"
+  )
+```
+
+```{r}
+nts_bfit %>%
+  select(Drift) %>%
+  gg_tsresiduals()
+```
+
+###### **Mean model**
+
+```{r}
+augment(nts_bfit) %>%
+  filter(.model == "Mean") %>%
+  ggplot(aes(x = month)) +
+  geom_line(aes(y = cases, colour = "Data")) +
+  geom_line(aes(y = .fitted, colour = "Fitted")) +
+  labs(
+    x = "Year",
+    y = "NTS cases",
+    colour = "",
+    title = "Observed vs Fitted Values (Mean Model)"
+  )
+```
+
+```{r}
+nts_bfit %>%
+  select(Mean) %>%
+  gg_tsresiduals()
+```
+
+###### Ljung Box test
+
+Null hypothesis (H₀): The residuals are independently distributed (no autocorrelation).
+
+```{r}
+nts_bfit %>%
+  augment() %>%
+  features(.resid, ljung_box, lag = 36)
+```
+
+-   Mean and Seasonal naïve models showed significant residual autocorrelation (p \< 0.05), indicating poor model adequacy.
+
+-   Naïve and Drift models did not show significant residual autocorrelation (p \> 0.05), suggesting acceptable residual independence.
+
+###### Forecast Accuracy
+
+```{r}
+nts_bfc <- nts_bfit %>%
+  forecast(h = 12)
+
+acc_bench <- accuracy(nts_bfc, test)
+
+acc_final <- accuracy(fc_k1, test)
+
+acc_compare <- bind_rows(acc_final, acc_bench)
+
+acc_compare %>%
+  filter(.type == "Test") %>%
+  select(.model, RMSE, MAE, MAPE) %>%
+  arrange(RMSE)
+
+
+```
+
+-   Seasonal naïve and Mean models produced the highest RMSE and MAE values, indicating poor predictive performance.
+
+-   Naïve and Drift models performed better but still had **higher forecast errors** compared to the fourier ARIMA model.
+
+-   fourier ARIMA clearly improves over naive benchmarks
+
+```{r}
+ggplot() +
+  geom_line(
+    data = test,
+    aes(x = month, y = cases),
+    colour = "black",
+    linewidth = 1.2
+  ) +
+
+  # Benchmark forecasts
+  geom_line(
+    data = nts_bfc,
+    aes(x = month, y = .mean, colour = .model),
+    linewidth = 1.1
+  ) +
+
+  # Vertical split line
+  geom_vline(
+    xintercept = yearmonth("2024 Jan"),
+    linetype = "dashed",
+    colour = "grey40"
+  ) +
+
+  scale_x_yearmonth(
+    date_breaks = "2 months",
+    date_labels = "%b %Y"
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "Seasonal_naive" = "#1b9e77",
+      "Naive" = "#d95f02",
+      "Drift" = "#7570b3",
+      "Mean" = "#e7298a"
+    )
+  ) +
+
+  labs(
+    title = "Benchmark Model Forecast Comparison (2024)",
+    subtitle = "Black line: Observed cases (2024)",
+    x = NULL,
+    y = "Number of NTS Cases",
+    colour = "Benchmark Model"
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+```
+
+### Comparison with ETS models
+
+| Model  | Structure               | Assumption                |
+|--------|-------------------------|---------------------------|
+| SES    | No trend, no season     | Level only                |
+| Holt   | Linear trend            | No season                 |
+| HW_add | Trend + additive season | Deterministic seasonality |
+
+##### Train
+
+```{r}
+ets_fit <- train %>%
+  model(
+    SES   = ETS(cases ~ error("A") + trend("N") + season("N")),
+    Holt  = ETS(cases ~ error("A") + trend("A") + season("N")),
+    HW_add = ETS(cases ~ error("A") + trend("A") + season("A"))
+  )
+report(ets_fit)
+```
+
+-   SES has the lowest AICc than other ETS models.
+
+##### Forecasting accuracy
+
+```{r}
+ets_fc <- ets_fit %>%
+  forecast(new_data = test)
+
+acc_ets <- accuracy(ets_fc, test)
+
+acc_final <- accuracy(fc_k1, test)
+
+acc_all_models <- bind_rows(acc_final, acc_ets)
+
+acc_all_models %>%
+  filter(.type == "Test") %>%
+  select(.model, RMSE, MAE, MAPE) 
+```
+
+```{r}
+#| eval: false
+fc <- fc_ets|> as_tibble()
+
+ggplot() +
+
+  geom_line(
+    data = test,
+    aes(x = month, y = cases),
+    colour = "black",
+    linewidth = 1.2
+  ) +
+
+  # ETS Forecasts
+  geom_line(
+    data = fc,
+    aes(x = month, y = .mean, colour = .model),
+    linewidth = 1.1
+  ) +
+
+  scale_x_yearmonth(
+    date_breaks = "2 months",
+    date_labels = "%b %Y"
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "SES" = "#1b9e77",
+      "Holt" = "#d95f02",
+      "HW_add" = "#7570b3"
+    )
+  ) +
+
+  labs(
+    title = "Comparison of Exponential Smoothing Forecasts (2024)",
+    subtitle = "Black line: Observed cases (2024)",
+    x = NULL,
+    y = "Number of NTS Cases",
+    colour = "ETS Model"
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+
+```
+
+![](images/ETS%20fc.png)
+
+Holt has slightly lower RMSE than ARIMA (42.77 vs 42.91) - That difference is **tiny** (0.14 cases). Statistically negligible.
+
+fourier ARIMA has lowest MAE, MASE –\> makes smaller absolute and relative errors.
+
+HW_add performs poorly. Additive seasonal smoothing did not generalize well. This supports previous findings that seasonality exists but is not strongly stochastic in smoothing sense.
+
+#### Residual Nonlinearity assessment
+
+**Ljung–Box at seasonal lag 12 and 24 on final model residual**
+
+```{r}
+augment(model_fourier_k1) %>%
+  features(.innov, ljung_box, lag = 24)
+```
+
+p \> 0.05 → no remaining autocorrelation.
+
+**extract residual from training model**
+
+```{r}
+resid_train <- augment(model_fourier_k1) %>%
+  filter(year(month) <= 2023) %>%
+  pull(.innov)
+
+resid_K1<- na.omit(resid_train)
+```
+
+```{r}
+bds.test(resid_K1)
+```
+
+p value \>0.05 , no strong nonlinear dependence detected
+
+```{r}
+library(keras)
+library(reticulate)
+virtualenv_create("r-reticulate")
+```
+
+#### Hybrid ARIMA-LSTM
+
+Hybrid=ARIMA baseline+LSTM residual forecast
+
+extract residual
+
+```{r}
+resid_train <- augment(model_fourier_k1) %>%
+  filter(year(month) <= 2023) %>%
+  pull(.innov)
+
+length(resid_train)
+
+```
+
+scale residual
+
+```{r}
+resid_scaled <- scale(resid_train)
+
+resid_mean <- attr(resid_scaled, "scaled:center")
+resid_sd   <- attr(resid_scaled, "scaled:scale")
+
+resid_scaled <- as.numeric(resid_scaled)
+```
+
+create lagged sequence
+
+```{r}
+create_sequences <- function(data, lag = 12) {
+  X <- list()
+  y <- c()
+  
+  for (i in (lag + 1):length(data)) {
+    X[[i - lag]] <- data[(i - lag):(i - 1)]
+    y[i - lag] <- data[i]
+  }
+  
+  X_array <- array(unlist(X), dim = c(length(X), lag, 1))
+  
+  list(X = X_array, y = y)
+}
+
+seq_data <- create_sequences(resid_scaled, lag = 12)
+
+X_train <- seq_data$X
+y_train <- seq_data$y
+
+dim(X_train)
+
+
+```
+
+Train LSTM
+
+```{r}
+fit_lstm_model <- function(units = 8, epochs = 100, batch_size = 8) {
+  
+  model <- keras_model_sequential() %>%
+    layer_lstm(units = units, input_shape = c(12, 1)) %>%
+    layer_dense(units = 1)
+  
+  model %>% compile(
+    loss = "mse",
+    optimizer = "adam"
+  )
+  
+  model %>% fit(
+  X_train, y_train,
+  epochs = epochs,
+  batch_size = batch_size,
+  validation_split = 0.2,
+  callbacks = callback_early_stopping(
+    monitor = "val_loss",
+    patience = 10,
+    restore_best_weights = TRUE
+  ),
+  verbose = 0
+)
+  
+  return(model)
+}
+
+```
+
+Hyperparameter tuning
+
+```{r}
+set.seed(123)
+lstm_A <- fit_lstm_model(units = 8, epochs = 100, batch_size = 8)
+
+set.seed(123)
+lstm_B <- fit_lstm_model(units = 8, epochs = 200, batch_size = 4)
+
+set.seed(123)
+lstm_C <- fit_lstm_model(units = 16, epochs = 100, batch_size = 8)
+```
+
+forecast 12 residuals
+
+```{r}
+
+forecast_residuals <- function(model, resid_scaled, h = 12, lag = 12) {
+  
+  last_seq <- resid_scaled[(length(resid_scaled)-lag+1):length(resid_scaled)]
+  last_seq <- array(last_seq, dim = c(1, lag, 1))
+  
+  preds <- numeric(h)
+  
+  for (i in 1:h) {
+    pred <- model %>% predict(last_seq)
+    preds[i] <- pred
+    
+    new_seq <- c(last_seq[1,2:lag,1], pred)
+    last_seq <- array(new_seq, dim = c(1, lag, 1))
+  }
+  
+  return(preds)
+}
+
+```
+
+```{r}
+resid_fc_A_scaled <- forecast_residuals(lstm_A, resid_scaled)
+resid_fc_B_scaled <- forecast_residuals(lstm_B, resid_scaled)
+resid_fc_C_scaled <- forecast_residuals(lstm_C, resid_scaled)
+
+```
+
+inverse scale
+
+```{r}
+resid_fc_A <- resid_fc_A_scaled * resid_sd + resid_mean
+resid_fc_B <- resid_fc_B_scaled * resid_sd + resid_mean
+resid_fc_C <- resid_fc_C_scaled * resid_sd + resid_mean
+```
+
+hybrid forecast
+
+```{r}
+hybrid_A <- fc_k1$.mean + resid_fc_A
+hybrid_B <- fc_k1$.mean + resid_fc_B
+hybrid_C <- fc_k1$.mean + resid_fc_C
+
+```
+
+compare accuracy
+
+```{r}
+accuracy_metrics <- function(pred, actual) {
+  
+  rmse <- sqrt(mean((pred - actual)^2))
+  mae  <- mean(abs(pred - actual))
+  mape <- mean(abs((pred - actual) / actual)) * 100
+  
+  return(c(RMSE = rmse,
+           MAE  = mae,
+           MAPE = mape))
+}
+
+```
+
+```{r}
+acc_ARIMA <- accuracy_metrics(fc_k1$.mean, test$cases)
+acc_A     <- accuracy_metrics(hybrid_A, test$cases)
+acc_B     <- accuracy_metrics(hybrid_B, test$cases)
+acc_C     <- accuracy_metrics(hybrid_C, test$cases)
+
+acc_table <- rbind(
+  ARIMA_Fourier_K1 = acc_ARIMA,
+  Hybrid_A = acc_A,
+  Hybrid_B = acc_B,
+  Hybrid_C = acc_C
+)
+
+round(acc_table, 2)
+
+```
+
+month-level error for LSTM B
+
+```{r}
+error_arima  <- fc_k1$.mean - test$cases
+error_hybrid <- hybrid_B - test$cases
+
+data.frame(
+  month = test$month,
+  ARIMA_error  = error_arima,
+  Hybrid_error = error_hybrid
+)
+
+```
+
+-   Hybrid model reduced forecast error magnitude in most 2024 months. Largest improvements observed in March and April (high-incidence months).
+
+-   April outbreak remained substantially underpredicted in both models.
+
+-   Hybrid model modestly reduced systematic underestimation during peak months.
+
+This suggests:
+
+-   ARIMA captured most structure.
+
+-   There is mild residual nonlinear structure.
+
+-   LSTM is correcting small systematic bias patterns.
+
+-   It is not discovering a fundamentally new signal.
+
+-   No strong nonlinear dependence, but small structured deviation exists.
+
+**conclusion on hybrid model**
+
+-   Absence of significant BDS result does not exclude subtle local nonlinear effects.
+
+-   Infectious disease transmission may exhibit short-lived nonlinear dynamics during high-incidence periods.
+
+-   Objective was to optimize short-term forecast accuracy, not merely confirm model adequacy.
+
+-   Hybrid ARIMA–LSTM explored as incremental refinement, not replacement of linear model.
+
+-   Hybrid model demonstrated modest but consistent improvement in RMSE,MAE, and MAPE.
+
+###### Excess case
+
+```{r}
+fc_plot_2024 <- fc_k1 %>%
+  hilo(level = 95) %>%
+  unpack_hilo(`95%`) %>%
+  as_tibble()
+
+fc_plot_2024 <- fc_k1 %>%
+  hilo(level = 95) %>%
+  unpack_hilo(`95%`) %>%
+  as_tibble()
+
+fc_plot_2024 <- fc_plot_2024 %>%
+  mutate(
+    hybrid_mean = hybrid_B,
+    threshold_95 = `95%_upper`
+  )
+
+fc_plot_2024 <- fc_plot_2024 %>%
+  select(month, hybrid_mean, threshold_95)
+
+plot_2024 <- test %>%
+  left_join(fc_plot_2024, by = "month") %>%
+  mutate(
+    excess_flag = cases > threshold_95
+  )
+
+```
+
+```{r}
+ggplot(plot_2024, aes(x = month)) +
+
+  # Observed bars
+  geom_col(
+    aes(y = cases, fill = excess_flag),
+    width = 25
+  ) +
+
+  # Hybrid forecast mean
+  geom_line(
+    aes(y = hybrid_mean, colour = "Forecast"),
+    linewidth = 1
+  ) +
+
+  # 95% upper threshold
+  geom_line(
+    aes(y = threshold_95, colour = "95% Upper Limit"),
+    linetype = "dashed",
+    linewidth = 1
+  ) +
+
+  scale_fill_manual(
+    values = c("FALSE" = "grey70", "TRUE" = "red"),
+    labels = c("Within Expected Range", "Excess Detected")
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "Forecast" = "#08519C",
+      "95% Upper Limit" = "red"
+    )
+  ) +
+
+  scale_x_yearmonth(
+    breaks = scales::breaks_width("2 months")
+  ) +
+
+  labs(
+    title = "Observed vs Expected NTS Cases (2024)",
+    subtitle = "Red bars indicate months exceeding 95% prediction limit",
+    x = "Month",
+    y = "Number of NTS Cases",
+    fill = "",
+    colour = ""
+  ) +
+
+  theme_classic(base_size = 14) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+
+
+```
+
+-   checked with MKAK: April has outbreak involving 3 location
+
+#### Forecast 2025
+
+Fit model to full dataset and create Forecast plot for 2025
+
+```{r}
+ARIMA_K1<- lab_month %>%
+  model(
+    ARIMA_fourier = ARIMA(cases ~ pdq(0,1,1) + PDQ(0,0,0) + fourier(K = 1))
+  )
+report(ARIMA_K1)
+
+fc_ARIMA_K1 <- ARIMA_K1 %>%
+  forecast(h = "12 months")
+
+fc_ARIMA_K1_2025 <- fc_ARIMA_K1 %>%
+  hilo(level = 95) %>%
+  unpack_hilo(`95%`)
+
+```
+
+```{r}
+ggplot() +
+
+  # 95% Prediction Interval
+  geom_ribbon(
+    data = fc_ARIMA_K1_2025,
+    aes(x = month,
+        ymin = `95%_lower`,
+        ymax = `95%_upper`,
+        fill = "95% Prediction Interval"),
+    alpha = 0.15
+  ) +
+
+  # Forecast mean
+  geom_line(
+    data = fc_ARIMA_K1_2025,
+    aes(x = month,
+        y = .mean,
+        colour = "Expected"),
+    linewidth = 1.2
+  ) +
+
+  # Observed data
+  geom_line(
+    data = lab_month,
+    aes(x = month,
+        y = cases,
+        colour = "Observed"),
+    linewidth = 1.2
+  ) +
+
+  # Axis formatting
+  scale_x_yearmonth(
+    date_breaks = "6 months",
+    date_labels = "%b %Y"
+  ) +
+
+  # Manual colours
+  scale_colour_manual(
+    values = c(
+      "Observed" = "black",
+      "Expected" = "#1F78B4"
+    )
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "95% Prediction Interval" = "#1F78B4"
+    )
+  ) +
+
+  labs(
+    title = "Observed and Forecast Monthly NTS Cases",
+    subtitle = "ARIMA(0,1,1) with Fourier(K = 1)",
+    x = NULL,
+    y = "Number of Cases"
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+```
+
+extract residual
+
+```{r}
+resid_full <- augment(ARIMA_K1) %>%
+  pull(.innov)
+```
+
+scale residual
+
+```{r}
+resid_scaled <- scale(resid_full)
+
+resid_mean <- attr(resid_scaled, "scaled:center")
+resid_sd   <- attr(resid_scaled, "scaled:scale")
+
+resid_scaled <- as.numeric(resid_scaled)
+```
+
+create lag
+
+```{r}
+seq_data_full <- create_sequences(resid_scaled, lag = 12)
+
+X_full <- seq_data_full$X
+y_full <- seq_data_full$y
+```
+
+fit LSTM model (LSTM B)
+
+```{r}
+set.seed(123)
+
+lstm_final <- keras_model_sequential() %>%
+  layer_lstm(units = 8, input_shape = c(12,1)) %>%
+  layer_dense(units = 1)
+
+lstm_final %>% compile(
+  loss = "mse",
+  optimizer = "adam"
+)
+
+lstm_final %>% fit(
+  X_full, y_full,
+  epochs = 200,
+  batch_size = 4,
+  verbose = 0
+)
+
+```
+
+forecast residual LSTM
+
+```{r}
+resid_fc_scaled <- forecast_residuals(
+  lstm_final,
+  resid_scaled,
+  h = 12   # or 24
+)
+```
+
+back transform
+
+```{r}
+resid_fc <- resid_fc_scaled * resid_sd + resid_mean
+```
+
+hybrid forecast
+
+```{r}
+hybrid_2025 <- fc_ARIMA_K1_2025$.mean + resid_fc
+```
+
+get 95% CI
+
+```{r}
+fc_hybrid_2025 <- fc_ARIMA_K1_2025 %>%
+  mutate(
+    hybrid_mean = hybrid_2025,
+    threshold_95 = `95%_upper`
+  )
+```
+
+plot
+
+```{r}
+ggplot() +
+
+  # Historical data
+  geom_line(
+    data = lab_month,
+    aes(x = month, y = cases),
+    colour = "black",
+    linewidth = 0.7
+  ) +
+
+  # 95% Prediction Interval
+  geom_ribbon(
+    data = fc_hybrid_2025,
+    aes(x = month,
+        ymin = `95%_lower`,
+        ymax = `95%_upper`),
+    fill = "#2C7FB8",
+    alpha = 0.15
+  ) +
+
+  # Hybrid Forecast
+  geom_line(
+    data = fc_hybrid_2025,
+    aes(x = month, y = hybrid_mean),
+    colour = "#08519C",
+    linewidth = 1.2
+  ) +
+
+  # Excess Threshold Line
+  geom_line(
+    data = fc_hybrid_2025,
+    aes(x = month, y = threshold_95),
+    colour = "red",
+    linetype = "dashed",
+    linewidth = 0.9
+  ) +
+
+  scale_x_yearmonth(
+    breaks = scales::breaks_width("6 months")
+  ) +
+
+  labs(
+    title = "Hybrid ARIMA–LSTM Forecast of Monthly NTS Cases (2025)",
+    subtitle = "Shaded area: 95% prediction interval | Dashed red line: Early warning threshold",
+    x = "Month",
+    y = "Number of laboratory-confirmed NTS cases"
+  ) +
+
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.title = element_text(face = "bold")
+  )
+
+```
+
+```{r}
+ggplot() +
+
+  geom_line(
+    data = lab_month %>% filter(year(month) >= 2024),
+    aes(x = month, y = cases, colour = "Observed"),
+    linewidth = 1
+  ) +
+
+  geom_ribbon(
+    data = fc_hybrid_2025,
+    aes(x = month,
+        ymin = `95%_lower`,
+        ymax = `95%_upper`,
+        fill = "95% Prediction Interval"),
+    alpha = 0.2
+  ) +
+
+  geom_line(
+    data = fc_hybrid_2025,
+    aes(x = month, y = hybrid_mean, colour = "Hybrid Forecast"),
+    linewidth = 1.2
+  ) +
+
+  geom_line(
+    data = fc_hybrid_2025,
+    aes(x = month, y = threshold_95, colour = "Early Warning Threshold"),
+    linetype = "dashed",
+    linewidth = 1
+  ) +
+
+  scale_x_yearmonth(
+    breaks = scales::breaks_width("2 months")
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "Observed" = "black",
+      "Hybrid Forecast" = "#08519C",
+      "Early Warning Threshold" = "red"
+    )
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "95% Prediction Interval" = "#2C7FB8"
+    )
+  ) +
+
+  labs(
+    title = "Hybrid Forecast and Early Warning Threshold (2024–2025)",
+    x = "Month",
+    y = "Number of NTS Cases",
+    colour = "",
+    fill = ""
+  ) +
+
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+
+```
+
+### Regional stratification
+
+#### assess regional trend
+
+```{r}
+lab_r <- lab %>%
+  count(month, region, name = "cases")
+```
+
+```{r}
+regional_summary <- lab_r %>%
+  as_tibble() %>%   
+  group_by(region) %>%
+  summarise(
+    mean_cases = mean(cases, na.rm = TRUE),
+    sd_cases   = sd(cases, na.rm = TRUE),
+    cv         = sd_cases / mean_cases,
+    min_cases  = min(cases, na.rm = TRUE),
+    max_cases  = max(cases, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+regional_summary
+
+
+
+```
+
+```{r}
+ggplot(regional_summary,
+       aes(x = reorder(region, cv), y = cv)) +
+
+  geom_col(fill = "#2C7FB8", width = 0.65) +
+
+  geom_text(aes(label = round(cv, 2)),
+            hjust = -0.1,
+            size = 4) +
+
+  coord_flip() +
+
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.1)),
+    labels = number_format(accuracy = 0.01)
+  ) +
+
+  labs(
+    title = "Regional Heterogeneity in Monthly NTS Incidence",
+    subtitle = "Coefficient of variation (CV = SD / Mean), 2018–2024",
+    x = NULL,
+    y = "Coefficient of Variation"
+  ) +
+
+  theme_classic(base_size = 14) +
+
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black")
+  )
+
+
+```
+
+```{r}
+ggplot(regional_summary,
+       aes(x = mean_cases, y = cv, label = region)) +
+
+  geom_point(size = 4, colour = "#08519C") +
+
+  geom_smooth(method = "lm",
+              se = FALSE,
+              linetype = "dashed",
+              colour = "grey40") +
+
+  geom_text(vjust = -0.8, size = 4) +
+
+  scale_y_continuous(labels = scales::number_format(accuracy = 0.01)) +
+
+  labs(
+    title = "Relationship Between Cases Magnitude and Relative Variability",
+    subtitle = "Regions with lower mean incidence exhibit greater proportional volatility",
+    x = "Mean Monthly Cases (2018–2024)",
+    y = "Coefficient of Variation"
+  ) +
+
+  theme_classic(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black")
+  )
+
+```
+
+```{r}
+lab_r <- lab_r %>%
+      as_tsibble(
+      index = month, 
+      key = region
+)
+```
+
+```{r}
+lab_r %>%
+  autoplot(cases) +
+  scale_x_yearmonth(breaks = "1 year") +
+  labs(
+    y = "NTS cases",
+    title = "Monthly trend of NTS cases"
+  )
+```
+
+```{r}
+lab_r %>%
+autoplot(cases) +
+facet_wrap(~region, nrow = 6, ncol = 1) +
+theme(legend.position = "none")
+
+```
+
+#### fit ARIMA K1 to region
+
+```{r}
+regional_fit <- lab_r %>%
+  filter(year(month) <= 2023) %>%
+  model(
+    ARIMA_k1 = ARIMA(cases ~ pdq(0,1,1) + fourier(K = 1))
+  )
+
+```
+
+```{r}
+regional_fc <- regional_fit %>%
+  forecast(
+    new_data = lab_r %>% filter(year(month) == 2024)
+  )
+```
+
+```{r}
+regional_acc <- accuracy(
+  regional_fc,
+  lab_r %>% filter(year(month) == 2024)
+)
+
+regional_acc
+
+```
+
+visualize the regional heterogeneity
+
+```{r}
+#| eval: false
+# ---------------------------
+# Panel A: Regional Time Series
+# ---------------------------
+
+p1 <- lab_r %>%
+  autoplot(cases) +
+  facet_wrap(~region, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = "Monthly NTS Cases") +
+  theme_classic(base_size = 12) +
+  theme(
+    strip.text = element_text(face = "bold"),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black"),
+    legend.position = "none",
+    plot.margin = margin(5, 10, 5, 5)
+  )
+
+# ---------------------------
+# Panel B: Regional Variability (CV)
+# ---------------------------
+
+p2 <- ggplot(regional_summary,
+             aes(x = reorder(region, cv), y = cv)) +
+  geom_col(fill = "#2C7FB8", width = 0.65) +
+  geom_text(aes(label = round(cv, 2)),
+            hjust = -0.15,
+            size = 3.5) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.1)),
+    labels = number_format(accuracy = 0.01)
+  ) +
+  labs(x = NULL, y = "Coefficient of Variation") +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black"),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+# ---------------------------
+# Panel C: Forecast Stability (RMSE)
+# ---------------------------
+
+p3 <- ggplot(regional_acc,
+             aes(x = reorder(region, RMSE), y = RMSE)) +
+  geom_col(fill = "#08519C", width = 0.65) +
+  geom_text(aes(label = round(RMSE, 1)),
+            hjust = -0.15,
+            size = 3.5) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.1))
+  ) +
+  labs(x = NULL, y = "RMSE (2024 Test)") +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black"),
+    plot.margin = margin(5, 5, 5, 10)
+  )
+
+# ---------------------------
+# Combine Panels with Labels
+# ---------------------------
+
+final_plot <- (p1 | p2 | p3) +
+  plot_annotation(
+    title = "Regional Heterogeneity in Cases Magnitude and Forecast Stability",
+    tag_levels = "A",
+    theme = theme(
+      plot.title = element_text(face = "bold", size = 16),
+      plot.tag = element_text(face = "bold", size = 14)
+    )
+  )
+
+
+
+final_plot
+```
+
+![](images/reg hetero.png){fig-align="center"}
+
+Clear regional heterogeneity in magnitude
+
+-   Central & Southern: high absolute burden
+
+-   Sabah & Sarawak: low mean but high proportional volatility
+
+-   Inverse mean–CV relationship
+
+-   Smaller regions are noisier
+
+-   Model performance varies regionally
+
+-   National model does not generalize uniformly
+
+-   Smaller series → higher instability → weaker model robustness
+
+#### fit auto arima
+
+```{r}
+regions <- unique(lab_r$region)
+
+for (r in regions) {
+
+  cat("\n========================\n")
+  cat("Region:", r, "\n")
+  cat("========================\n")
+  
+  fit <- lab_r %>%
+    filter(region == r) %>%
+    model(ARIMA_auto = ARIMA(cases))
+  
+  fit %>% select(ARIMA_auto) %>% report()
+}
+```
+
+• Central, Northern, Southern: ARIMA(0,1,1) • East Coast: stationary ARIMA(1,0,1) • Sarawak: ARIMA(0,1,2) • Sabah: ARIMA(2,0,2) • Differencing order varies (d = 0 vs d = 1) • Autoregressive complexity differs • Clear structural heterogeneity across regions
+
+summarize the evidence of heterogeneity
+
+```{r}
+regional_summary
+
+regional_rmse <- regional_acc %>%
+  filter(.type == "Test") %>%
+  select(region, RMSE)
+
+regional_models <- tibble::tibble(
+  region = c("Central", "East Coast", "Northern",
+             "Sabah", "Sarawak", "Southern"),
+  auto_arima = c("ARIMA(0,1,1)",
+                 "ARIMA(1,0,1)",
+                 "ARIMA(0,1,1)",
+                 "ARIMA(2,0,2)",
+                 "ARIMA(0,1,2)",
+                 "ARIMA(0,1,1)")
+)
+
+heterogeneity_table <- regional_summary %>%
+  select(region, mean_cases, sd_cases, cv) %>%
+  left_join(regional_rmse, by = "region") %>%
+  left_join(regional_models, by = "region") %>%
+  arrange(desc(mean_cases))
+
+heterogeneity_table
+```
+
+#### fit hybrid model
+
+##### northern region
+
+nothern region has highest ACF1
+
+```{r}
+# extract data
+northern_data <- lab_r %>%
+  filter(region == "Northern")
+
+# split data
+train_north <- northern_data %>%
+  filter(year(month) <= 2023)
+
+test_north <- northern_data %>%
+  filter(year(month) == 2024)
+
+# fit arima k1
+fit_north <- train_north %>%
+  model(
+    ARIMA_k1 = ARIMA(cases ~ pdq(0,1,1) + fourier(K = 1))
+  )
+
+# forecast 2024
+fc_north <- fit_north %>%
+  forecast(new_data = test_north)
+
+# baseline accuracy
+acc_arima_north <- accuracy(fc_north, test_north)
+acc_arima_north
+
+# extract residual
+resid_north <- augment(fit_north) %>%
+  pull(.innov)
+
+resid_scaled <- scale(resid_north)
+
+resid_mean <- attr(resid_scaled, "scaled:center")
+resid_sd   <- attr(resid_scaled, "scaled:scale")
+
+resid_scaled <- as.numeric(resid_scaled)
+
+# create lag
+seq_data <- create_sequences(resid_scaled, lag = 12)
+
+X_train <- seq_data$X
+y_train <- seq_data$y
+
+# fit LSTM model B
+set.seed(123)
+
+lstm_north <- keras_model_sequential() %>%
+  layer_lstm(units = 8, input_shape = c(12,1)) %>%
+  layer_dense(units = 1)
+
+lstm_north %>% compile(
+  loss = "mse",
+  optimizer = "adam"
+)
+
+lstm_north %>% fit(
+  X_train, y_train,
+  epochs = 200,
+  batch_size = 4,
+  validation_split = 0.2,
+  callbacks = callback_early_stopping(patience = 10),
+  verbose = 0
+)
+
+resid_fc_scaled <- forecast_residuals(
+  lstm_north,
+  resid_scaled,
+  h = 12
+)
+
+resid_fc <- resid_fc_scaled * resid_sd + resid_mean
+
+# hybrid forecast
+hybrid_north <- fc_north$.mean + resid_fc
+
+# hybrid accuracy
+accuracy_metrics <- function(pred, actual) {
+  rmse <- sqrt(mean((pred - actual)^2))
+  mae  <- mean(abs(pred - actual))
+  mape <- mean(abs((pred - actual) / actual)) * 100
+  
+  c(RMSE = rmse, MAE = mae, MAPE = mape)
+}
+
+acc_hybrid_north <- accuracy_metrics(
+  hybrid_north,
+  test_north$cases
+)
+
+acc_hybrid_north
+
+```
+
+the hybrid model didnt improve the forecasting accuracy for smaller samples
+
+##### Summary
+
+**National-Level Surveillance**
+
+result shows:
+
+-   National aggregation reduces volatility (lower relative instability).
+
+-   High-incidence regions share similar ARIMA(0,1,1) structure.
+
+-   Hybrid refinement performs better at national scale.
+
+-   Aggregation stabilizes early-warning signal.
+
+This supports the role of national surveillance as:
+
+-   Detection of large-scale or cross-border outbreaks - When outbreaks affect multiple regions (e.g., contaminated food distribution chains), signals accumulate at the national level, amplifying detectability.
+
+-   Stabilized early-warning baseline - Aggregation reduces stochastic noise from smaller regions, improving sensitivity to meaningful deviations.
+
+-   Resource prioritization - A national alert can trigger coordinated investigation and inter-regional response.
+
+-   Monitoring long-term trend shifts - National model better captures macro-level epidemiological changes.
+
+Regional dynamics are not simply scaled-down versions of the national process. Because of higher volatility and smaller sample size, complex hybrid models may not be stable regionally. Simpler seasonal ARIMA baselines may be more operationally robust.
+
+tiered surveillance will be more beneficial:
+
+**Tier 1 — National Hybrid Model**
+
+-   Detect large-scale or cross-regional outbreaks.
+
+-   Provide stable early warning.
+
+-   Monitor overall epidemiological trend.
+
+-   Guide coordinated response.
+
+**Tier 2 — Regional Seasonal Baseline Models**
+
+-   Detect localized anomalies.
+
+-   Account for region-specific structure.
+
+-   Trigger local investigation.
+
+-   Serve as early signal before national impact.
